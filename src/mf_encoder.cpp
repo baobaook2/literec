@@ -1,5 +1,6 @@
 #include "mf_encoder.h"
 
+#include <shlwapi.h>
 #include <algorithm>
 #include <cstring>
 
@@ -11,8 +12,15 @@ MfEncoder::~MfEncoder() {
 
 void MfEncoder::SetError(const wchar_t* step, HRESULT hr) {
     wchar_t buf[320]{};
-    swprintf_s(buf, L"%s (HRESULT=0x%08X)", step, static_cast<unsigned>(hr));
-    lastError_ = buf;
+    swprintf_s(buf, L"%s (0x%08X)", step, static_cast<unsigned>(hr));
+    if (lastError_.empty()) {
+        lastError_ = buf;
+    } else {
+        // Keep the first error plus any distinct subsequent summary
+        if (lastError_.find(buf) == std::wstring::npos && lastError_.size() < 400) {
+            lastError_ += L"\n" + std::wstring(buf);
+        }
+    }
 }
 
 uint32_t MfEncoder::ComputeTargetBitrate(int width, int height, int fps) const {
@@ -81,18 +89,25 @@ static HRESULT CreateAudioInType(uint32_t sampleRate, uint32_t channels, IMFMedi
     return S_OK;
 }
 
+static void CleanupHandles(ComPtr<IMFSinkWriter>& sw, ComPtr<IMFMediaSink>& ms, ComPtr<IMFByteStream>& bs) {
+    sw.Reset();
+    if (ms) {
+        ms->Shutdown();
+        ms.Reset();
+    }
+    if (bs) {
+        bs->Close();
+        bs.Reset();
+    }
+}
+
 bool MfEncoder::TryStartAttempt(const std::wstring& outputPath,
                                 int fps,
                                 bool enableHw,
                                 bool useNv12,
                                 bool withAudio,
                                 bool useMediaSink) {
-    sinkWriter_.Reset();
-    if (mediaSink_) {
-        mediaSink_->Shutdown();
-        mediaSink_.Reset();
-    }
-    byteStream_.Reset();
+    CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
     videoStreamIndex_ = 0;
     audioStreamIndex_ = 1;
 
@@ -116,54 +131,95 @@ bool MfEncoder::TryStartAttempt(const std::wstring& outputPath,
 
     if (!useMediaSink) {
         hr = MFCreateSinkWriterFromURL(outputPath.c_str(), nullptr, attrs.Get(), &sinkWriter_);
-        if (FAILED(hr)) { SetError(L"MFCreateSinkWriterFromURL", hr); return false; }
-
+        if (FAILED(hr)) {
+            SetError(L"MFCreateSinkWriterFromURL", hr);
+            return false;
+        }
         hr = sinkWriter_->AddStream(videoOutType.Get(), &videoStreamIndex_);
-        if (FAILED(hr)) { SetError(L"AddStream(H264)", hr); return false; }
-
+        if (FAILED(hr)) {
+            SetError(L"AddStream(H264)", hr);
+            CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
+            return false;
+        }
         if (withAudio) {
             hr = sinkWriter_->AddStream(audioOutType.Get(), &audioStreamIndex_);
-            if (FAILED(hr)) { SetError(L"AddStream(AAC)", hr); return false; }
+            if (FAILED(hr)) {
+                SetError(L"AddStream(AAC)", hr);
+                CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
+                return false;
+            }
         }
     } else {
-        // Alternative explicit path: MFCreateFile -> MFCreateMPEG4MediaSink -> MFCreateSinkWriterFromMediaSink
-        hr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST,
-                          MF_FILEFLAGS_NONE, outputPath.c_str(), &byteStream_);
-        if (FAILED(hr)) { SetError(L"MFCreateFile", hr); return false; }
+        // Explicit Win32 IStream -> IMFByteStream -> MFCreateMPEG4MediaSink (no URL parser issues)
+        ComPtr<IStream> fileStream;
+        hr = SHCreateStreamOnFileEx(outputPath.c_str(),
+                                    STGM_CREATE | STGM_READWRITE | STGM_SHARE_DENY_NONE,
+                                    FILE_ATTRIBUTE_NORMAL, TRUE, nullptr, &fileStream);
+        if (FAILED(hr)) {
+            SetError(L"SHCreateStreamOnFileEx", hr);
+            return false;
+        }
+
+        hr = MFCreateMFByteStreamOnStream(fileStream.Get(), &byteStream_);
+        if (FAILED(hr)) {
+            SetError(L"MFCreateMFByteStreamOnStream", hr);
+            CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
+            return false;
+        }
 
         hr = MFCreateMPEG4MediaSink(byteStream_.Get(), videoOutType.Get(),
                                     withAudio ? audioOutType.Get() : nullptr, &mediaSink_);
-        if (FAILED(hr)) { SetError(L"MFCreateMPEG4MediaSink", hr); return false; }
+        if (FAILED(hr)) {
+            SetError(L"MFCreateMPEG4MediaSink", hr);
+            CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
+            return false;
+        }
 
         hr = MFCreateSinkWriterFromMediaSink(mediaSink_.Get(), attrs.Get(), &sinkWriter_);
-        if (FAILED(hr)) { SetError(L"MFCreateSinkWriterFromMediaSink", hr); return false; }
-
+        if (FAILED(hr)) {
+            SetError(L"MFCreateSinkWriterFromMediaSink", hr);
+            CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
+            return false;
+        }
         videoStreamIndex_ = 0;
         audioStreamIndex_ = 1;
     }
 
     ComPtr<IMFMediaType> videoInType;
     hr = CreateVideoInType(width_, height_, fps, useNv12, &videoInType);
-    if (FAILED(hr)) { SetError(L"CreateVideoInType", hr); return false; }
+    if (FAILED(hr)) {
+        SetError(L"CreateVideoInType", hr);
+        CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
+        return false;
+    }
 
     hr = sinkWriter_->SetInputMediaType(videoStreamIndex_, videoInType.Get(), nullptr);
     if (FAILED(hr)) {
         SetError(useNv12 ? L"SetInputMediaType(NV12)" : L"SetInputMediaType(RGB32)", hr);
+        CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
         return false;
     }
 
     if (withAudio) {
         ComPtr<IMFMediaType> audioInType;
         hr = CreateAudioInType(sampleRate_, channels_, &audioInType);
-        if (FAILED(hr)) { SetError(L"CreateAudioInType", hr); return false; }
-
+        if (FAILED(hr)) {
+            SetError(L"CreateAudioInType", hr);
+            CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
+            return false;
+        }
         hr = sinkWriter_->SetInputMediaType(audioStreamIndex_, audioInType.Get(), nullptr);
-        if (FAILED(hr)) { SetError(L"SetInputMediaType(PCM)", hr); return false; }
+        if (FAILED(hr)) {
+            SetError(L"SetInputMediaType(PCM)", hr);
+            CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
+            return false;
+        }
     }
 
     hr = sinkWriter_->BeginWriting();
     if (FAILED(hr)) {
         SetError(L"BeginWriting", hr);
+        CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
         return false;
     }
 
@@ -193,19 +249,18 @@ bool MfEncoder::Start(const std::wstring& outputPath,
     channels_ = channels;
     lastError_.clear();
 
-    // Try with requested audio first, then fallback to video-only if audio MFT fails.
-    // Within each, try explicit MediaSink + URL SinkWriter across HW/SW and NV12/RGB32.
     const bool audioAttempts[] = { enableAudio, false };
     const int audioCount = enableAudio ? 2 : 1;
 
+    // Prefer explicit IStream/MediaSink first, then URL SinkWriter; HW then SW; NV12 then RGB32
     struct Mode { bool hw; bool nv12; bool mediaSink; };
     const Mode modes[] = {
         { true,  true,  true  },
-        { true,  true,  false },
-        { true,  false, true  },
         { false, true,  true  },
-        { false, true,  false },
-        { false, false, true  }
+        { true,  false, true  },
+        { false, false, true  },
+        { true,  true,  false },
+        { false, true,  false }
     };
 
     for (int a = 0; a < audioCount; ++a) {
@@ -217,12 +272,7 @@ bool MfEncoder::Start(const std::wstring& outputPath,
         }
     }
 
-    sinkWriter_.Reset();
-    if (mediaSink_) {
-        mediaSink_->Shutdown();
-        mediaSink_.Reset();
-    }
-    byteStream_.Reset();
+    CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
     DeleteFileW(outputPath.c_str());
     lastError_ += L"\nĐường dẫn: " + outputPath;
     return false;
@@ -320,13 +370,8 @@ bool MfEncoder::Finalize() {
     HRESULT hr = S_OK;
     if (sinkWriter_) {
         hr = sinkWriter_->Finalize();
-        sinkWriter_.Reset();
     }
-    if (mediaSink_) {
-        mediaSink_->Shutdown();
-        mediaSink_.Reset();
-    }
-    byteStream_.Reset();
+    CleanupHandles(sinkWriter_, mediaSink_, byteStream_);
     nv12Buffer_.clear();
     nv12Buffer_.shrink_to_fit();
     return SUCCEEDED(hr);

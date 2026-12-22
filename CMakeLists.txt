@@ -18,6 +18,7 @@ add_executable(LiteRec WIN32
     src/mf_encoder.cpp
     src/recorder.cpp
     src/region_picker.cpp
+    src/window_capture.cpp
     src/main_window.cpp
 )
 
@@ -57,4 +58,5 @@ target_link_libraries(LiteRec PRIVATE
     winmm
     propsys
     avrt
+    dwmapi
 )

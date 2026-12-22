@@ -113,7 +113,7 @@ bool Recorder::Start(const AppConfig& config, const MonitorInfo& monitor, std::w
     }
 
     if (!capture_.Initialize(monitor.adapterIndex, monitor.outputIndex, cropLocal, outWidth_, outHeight_)) {
-        outError = L"Không thể khởi tạo DXGI Desktop Duplication.";
+        outError = L"Không thể khởi tạo bộ quay màn hình: " + capture_.LastError();
         return false;
     }
 

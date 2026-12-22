@@ -4,6 +4,7 @@
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <string>
 #include <vector>
 
 namespace lr {
@@ -18,22 +19,25 @@ public:
     bool Initialize(int adapterIndex, int outputIndex, RECT cropRect, int outWidth, int outHeight);
     void Shutdown();
 
-    // Captures current desktop frame (or reuses cached scaled texture if desktop unchanged).
-    // Copies tightly packed BGRA pixels into dstBuffer (size >= outWidth * outHeight * 4).
-    // Returns false only on unrecoverable error; timeout reuses last valid frame.
     bool CaptureFrame(uint8_t* dstBuffer, size_t dstStrideBytes);
 
     int OutputWidth() const { return outWidth_; }
     int OutputHeight() const { return outHeight_; }
+    bool IsUsingGdiFallback() const { return useGdiFallback_; }
+    const std::wstring& LastError() const { return lastError_; }
 
 private:
     bool InitDuplication();
     bool InitVideoProcessor(int srcW, int srcH);
+    bool InitGdiFallback();
+    bool CaptureGdiFrame(uint8_t* dstBuffer, size_t dstStrideBytes);
     bool ProcessGpuToStaging(ID3D11Texture2D* srcTex);
     bool ProcessCpuFallback(ID3D11Texture2D* srcTex);
+    void SetError(const wchar_t* step, HRESULT hr);
 
     int adapterIndex_ = 0;
     int outputIndex_ = 0;
+    RECT monitorRect_{};
     RECT cropRect_{};
     int desktopWidth_ = 0;
     int desktopHeight_ = 0;
@@ -41,6 +45,8 @@ private:
     int outHeight_ = 0;
     bool hasValidFrame_ = false;
     bool useVideoProcessor_ = false;
+    bool useGdiFallback_ = false;
+    std::wstring lastError_;
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
@@ -54,10 +60,16 @@ private:
     ComPtr<ID3D11Texture2D> gpuScaledTex_;
     ComPtr<ID3D11VideoProcessorOutputView> vpOutView_;
 
-    // Staging texture strictly sized to outWidth_ x outHeight_ (minimizes RAM/bandwidth)
+    // Staging texture strictly sized to outWidth_ x outHeight_
     ComPtr<ID3D11Texture2D> stagingTex_;
-    // CPU fallback staging texture (created only if GPU VideoProcessor unavailable)
     ComPtr<ID3D11Texture2D> fullStagingTex_;
+
+    // GDI BitBlt fallback (for hybrid GPUs, VMs, RDP, or DXGI unsupported drivers)
+    HDC screenDc_ = nullptr;
+    HDC memDc_ = nullptr;
+    HBITMAP dibBitmap_ = nullptr;
+    HGDIOBJ oldBitmap_ = nullptr;
+    uint8_t* dibBits_ = nullptr;
 };
 
 } // namespace lr

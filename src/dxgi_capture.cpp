@@ -9,6 +9,12 @@ DxgiCapture::~DxgiCapture() {
     Shutdown();
 }
 
+void DxgiCapture::SetError(const wchar_t* step, HRESULT hr) {
+    wchar_t buf[256]{};
+    swprintf_s(buf, L"%s (HRESULT=0x%08X)", step, static_cast<unsigned>(hr));
+    lastError_ = buf;
+}
+
 std::vector<MonitorInfo> DxgiCapture::EnumerateMonitors() {
     std::vector<MonitorInfo> result;
     ComPtr<IDXGIFactory1> factory;
@@ -52,56 +58,134 @@ bool DxgiCapture::Initialize(int adapterIndex, int outputIndex, RECT cropRect, i
     outHeight_ = MakeEven(outHeight);
     hasValidFrame_ = false;
     useVideoProcessor_ = false;
+    useGdiFallback_ = false;
+    lastError_.clear();
 
     ComPtr<IDXGIFactory1> factory;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-        return false;
+    HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) {
+        SetError(L"CreateDXGIFactory1 thất bại", hr);
+        return InitGdiFallback();
     }
 
     ComPtr<IDXGIAdapter1> adapter;
-    if (FAILED(factory->EnumAdapters1(static_cast<UINT>(adapterIndex_), &adapter))) {
-        return false;
+    hr = factory->EnumAdapters1(static_cast<UINT>(adapterIndex_), &adapter);
+    if (FAILED(hr)) {
+        SetError(L"EnumAdapters1 thất bại", hr);
+        return InitGdiFallback();
+    }
+
+    // Grab monitor virtual coordinates up front in case we fall back to GDI
+    {
+        ComPtr<IDXGIOutput> out;
+        if (SUCCEEDED(adapter->EnumOutputs(static_cast<UINT>(outputIndex_), &out))) {
+            DXGI_OUTPUT_DESC desc{};
+            if (SUCCEEDED(out->GetDesc(&desc))) {
+                monitorRect_ = desc.DesktopCoordinates;
+                desktopWidth_ = monitorRect_.right - monitorRect_.left;
+                desktopHeight_ = monitorRect_.bottom - monitorRect_.top;
+            }
+        }
     }
 
     D3D_FEATURE_LEVEL featureLevels[] = {
         D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0
     };
+
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-    HRESULT hr = D3D11CreateDevice(
-        adapter.Get(),
-        D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr,
-        flags,
-        featureLevels,
-        ARRAYSIZE(featureLevels),
-        D3D11_SDK_VERSION,
-        &device_,
-        nullptr,
-        &context_);
+    hr = D3D11CreateDevice(
+        adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
+        featureLevels, ARRAYSIZE(featureLevels), D3D11_SDK_VERSION,
+        &device_, nullptr, &context_);
 
     if (FAILED(hr)) {
-        // Retry without video support flag on older drivers
         flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         hr = D3D11CreateDevice(
-            adapter.Get(),
-            D3D_DRIVER_TYPE_UNKNOWN,
-            nullptr,
-            flags,
-            featureLevels,
-            ARRAYSIZE(featureLevels),
-            D3D11_SDK_VERSION,
-            &device_,
-            nullptr,
-            &context_);
-        if (FAILED(hr)) return false;
+            adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
+            featureLevels, ARRAYSIZE(featureLevels), D3D11_SDK_VERSION,
+            &device_, nullptr, &context_);
     }
 
-    if (!InitDuplication()) {
+    // Try DXGI Desktop Duplication first
+    if (SUCCEEDED(hr) && InitDuplication()) {
+        // Clamp cropRect to desktop bounds
+        if (cropRect_.right <= cropRect_.left || cropRect_.bottom <= cropRect_.top) {
+            cropRect_ = {0, 0, desktopWidth_, desktopHeight_};
+        } else {
+            cropRect_.left = std::max<LONG>(0, std::min<LONG>(cropRect_.left, desktopWidth_ - 2));
+            cropRect_.top = std::max<LONG>(0, std::min<LONG>(cropRect_.top, desktopHeight_ - 2));
+            cropRect_.right = std::max<LONG>(cropRect_.left + 2, std::min<LONG>(cropRect_.right, desktopWidth_));
+            cropRect_.bottom = std::max<LONG>(cropRect_.top + 2, std::min<LONG>(cropRect_.bottom, desktopHeight_));
+        }
+
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = static_cast<UINT>(outWidth_);
+        sd.Height = static_cast<UINT>(outHeight_);
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (SUCCEEDED(device_->CreateTexture2D(&sd, nullptr, &stagingTex_))) {
+            useVideoProcessor_ = InitVideoProcessor(desktopWidth_, desktopHeight_);
+            return true;
+        }
+    }
+
+    // Seamless fallback to GDI BitBlt (works on hybrid laptops, VMs, RDP, Windows 10/11)
+    duplication_.Reset();
+    context_.Reset();
+    device_.Reset();
+    return InitGdiFallback();
+}
+
+bool DxgiCapture::InitDuplication() {
+    duplication_.Reset();
+
+    ComPtr<IDXGIDevice> dxgiDevice;
+    HRESULT hr = device_.As(&dxgiDevice);
+    if (FAILED(hr)) { SetError(L"Query IDXGIDevice thất bại", hr); return false; }
+
+    ComPtr<IDXGIAdapter> adapter;
+    hr = dxgiDevice->GetAdapter(&adapter);
+    if (FAILED(hr)) { SetError(L"GetAdapter thất bại", hr); return false; }
+
+    ComPtr<IDXGIOutput> output;
+    hr = adapter->EnumOutputs(static_cast<UINT>(outputIndex_), &output);
+    if (FAILED(hr)) { SetError(L"EnumOutputs thất bại", hr); return false; }
+
+    DXGI_OUTPUT_DESC outDesc{};
+    output->GetDesc(&outDesc);
+    monitorRect_ = outDesc.DesktopCoordinates;
+    desktopWidth_ = outDesc.DesktopCoordinates.right - outDesc.DesktopCoordinates.left;
+    desktopHeight_ = outDesc.DesktopCoordinates.bottom - outDesc.DesktopCoordinates.top;
+
+    ComPtr<IDXGIOutput1> output1;
+    hr = output.As(&output1);
+    if (FAILED(hr)) { SetError(L"Query IDXGIOutput1 thất bại", hr); return false; }
+
+    hr = output1->DuplicateOutput(device_.Get(), &duplication_);
+    if (FAILED(hr)) {
+        SetError(L"DuplicateOutput thất bại", hr);
         return false;
     }
+    return true;
+}
 
-    // Clamp cropRect to desktop bounds
+bool DxgiCapture::InitGdiFallback() {
+    if (desktopWidth_ <= 0 || desktopHeight_ <= 0) {
+        monitorRect_.left = 0;
+        monitorRect_.top = 0;
+        desktopWidth_ = GetSystemMetrics(SM_CXSCREEN);
+        desktopHeight_ = GetSystemMetrics(SM_CYSCREEN);
+        monitorRect_.right = desktopWidth_;
+        monitorRect_.bottom = desktopHeight_;
+    }
+
     if (cropRect_.right <= cropRect_.left || cropRect_.bottom <= cropRect_.top) {
         cropRect_ = {0, 0, desktopWidth_, desktopHeight_};
     } else {
@@ -111,47 +195,71 @@ bool DxgiCapture::Initialize(int adapterIndex, int outputIndex, RECT cropRect, i
         cropRect_.bottom = std::max<LONG>(cropRect_.top + 2, std::min<LONG>(cropRect_.bottom, desktopHeight_));
     }
 
-    // Small staging texture sized to OUTPUT resolution
-    D3D11_TEXTURE2D_DESC sd{};
-    sd.Width = static_cast<UINT>(outWidth_);
-    sd.Height = static_cast<UINT>(outHeight_);
-    sd.MipLevels = 1;
-    sd.ArraySize = 1;
-    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    sd.SampleDesc.Count = 1;
-    sd.Usage = D3D11_USAGE_STAGING;
-    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    if (FAILED(device_->CreateTexture2D(&sd, nullptr, &stagingTex_))) {
+    screenDc_ = GetDC(nullptr);
+    if (!screenDc_) {
+        lastError_ = L"Không thể lấy Desktop DC (GDI fallback).";
         return false;
     }
 
-    // Attempt GPU scaling/crop via D3D11 Video Processor
-    useVideoProcessor_ = InitVideoProcessor(desktopWidth_, desktopHeight_);
+    memDc_ = CreateCompatibleDC(screenDc_);
+    if (!memDc_) {
+        ReleaseDC(nullptr, screenDc_);
+        screenDc_ = nullptr;
+        lastError_ = L"CreateCompatibleDC thất bại.";
+        return false;
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = outWidth_;
+    bmi.bmiHeader.biHeight = -outHeight_; // Negative height = top-down BGRA
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    dibBitmap_ = CreateDIBSection(memDc_, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dibBitmap_ || !bits) {
+        DeleteDC(memDc_);
+        ReleaseDC(nullptr, screenDc_);
+        memDc_ = nullptr;
+        screenDc_ = nullptr;
+        lastError_ = L"CreateDIBSection thất bại.";
+        return false;
+    }
+
+    dibBits_ = static_cast<uint8_t*>(bits);
+    oldBitmap_ = SelectObject(memDc_, dibBitmap_);
+    SetStretchBltMode(memDc_, HALFTONE);
+    useGdiFallback_ = true;
     return true;
 }
 
-bool DxgiCapture::InitDuplication() {
-    duplication_.Reset();
+bool DxgiCapture::CaptureGdiFrame(uint8_t* dstBuffer, size_t dstStrideBytes) {
+    if (!screenDc_ || !memDc_ || !dibBits_) return false;
 
-    ComPtr<IDXGIDevice> dxgiDevice;
-    if (FAILED(device_.As(&dxgiDevice))) return false;
+    const int srcX = monitorRect_.left + cropRect_.left;
+    const int srcY = monitorRect_.top + cropRect_.top;
+    const int srcW = cropRect_.right - cropRect_.left;
+    const int srcH = cropRect_.bottom - cropRect_.top;
 
-    ComPtr<IDXGIAdapter> adapter;
-    if (FAILED(dxgiDevice->GetAdapter(&adapter))) return false;
+    BOOL ok = FALSE;
+    if (srcW == outWidth_ && srcH == outHeight_) {
+        ok = BitBlt(memDc_, 0, 0, outWidth_, outHeight_, screenDc_, srcX, srcY, SRCCOPY | CAPTUREBLT);
+    } else {
+        ok = StretchBlt(memDc_, 0, 0, outWidth_, outHeight_, screenDc_, srcX, srcY, srcW, srcH, SRCCOPY | CAPTUREBLT);
+    }
+    if (!ok) return false;
 
-    ComPtr<IDXGIOutput> output;
-    if (FAILED(adapter->EnumOutputs(static_cast<UINT>(outputIndex_), &output))) return false;
-
-    DXGI_OUTPUT_DESC outDesc{};
-    output->GetDesc(&outDesc);
-    desktopWidth_ = outDesc.DesktopCoordinates.right - outDesc.DesktopCoordinates.left;
-    desktopHeight_ = outDesc.DesktopCoordinates.bottom - outDesc.DesktopCoordinates.top;
-
-    ComPtr<IDXGIOutput1> output1;
-    if (FAILED(output.As(&output1))) return false;
-
-    HRESULT hr = output1->DuplicateOutput(device_.Get(), &duplication_);
-    return SUCCEEDED(hr);
+    const size_t rowBytes = static_cast<size_t>(outWidth_) * 4;
+    if (dstStrideBytes == rowBytes) {
+        std::memcpy(dstBuffer, dibBits_, rowBytes * static_cast<size_t>(outHeight_));
+    } else {
+        for (int y = 0; y < outHeight_; ++y) {
+            std::memcpy(dstBuffer + y * dstStrideBytes, dibBits_ + y * rowBytes, rowBytes);
+        }
+    }
+    return true;
 }
 
 bool DxgiCapture::InitVideoProcessor(int srcW, int srcH) {
@@ -240,6 +348,10 @@ bool DxgiCapture::ProcessCpuFallback(ID3D11Texture2D* srcTex) {
 }
 
 bool DxgiCapture::CaptureFrame(uint8_t* dstBuffer, size_t dstStrideBytes) {
+    if (useGdiFallback_) {
+        return CaptureGdiFrame(dstBuffer, dstStrideBytes);
+    }
+
     if (!duplication_ && !InitDuplication()) {
         return false;
     }
@@ -251,11 +363,10 @@ bool DxgiCapture::CaptureFrame(uint8_t* dstBuffer, size_t dstStrideBytes) {
     if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
         duplication_.Reset();
         InitDuplication();
-        return hasValidFrame_; // Reuse last frame while recovering
+        return hasValidFrame_;
     }
 
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        // Screen didn't change — reuse previous staging texture to save GPU/CPU!
         if (!hasValidFrame_) return true;
     } else if (SUCCEEDED(hr)) {
         ComPtr<ID3D11Texture2D> acquiredTex;
@@ -288,7 +399,6 @@ bool DxgiCapture::CaptureFrame(uint8_t* dstBuffer, size_t dstStrideBytes) {
         return false;
     }
 
-    // Nearest-neighbor crop + scale fallback (very lightweight CPU usage)
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(context_->Map(fullStagingTex_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
         const uint8_t* srcBase = static_cast<const uint8_t*>(mapped.pData);
@@ -325,8 +435,28 @@ void DxgiCapture::Shutdown() {
     duplication_.Reset();
     context_.Reset();
     device_.Reset();
+
+    if (memDc_) {
+        if (oldBitmap_) {
+            SelectObject(memDc_, oldBitmap_);
+            oldBitmap_ = nullptr;
+        }
+        if (dibBitmap_) {
+            DeleteObject(dibBitmap_);
+            dibBitmap_ = nullptr;
+        }
+        DeleteDC(memDc_);
+        memDc_ = nullptr;
+    }
+    if (screenDc_) {
+        ReleaseDC(nullptr, screenDc_);
+        screenDc_ = nullptr;
+    }
+    dibBits_ = nullptr;
+
     hasValidFrame_ = false;
     useVideoProcessor_ = false;
+    useGdiFallback_ = false;
 }
 
 } // namespace lr

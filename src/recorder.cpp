@@ -121,7 +121,7 @@ bool Recorder::Start(const AppConfig& config, const MonitorInfo& monitor, std::w
     if (!encoder_.Start(outputPath_, outWidth_, outHeight_, config.fps, enableAudio,
                         WasapiAudio::kSampleRate, WasapiAudio::kChannels)) {
         capture_.Shutdown();
-        outError = L"Không thể khởi tạo Media Foundation H.264/MP4 Encoder.";
+        outError = L"Không thể khởi tạo H.264/MP4 Encoder: " + encoder_.LastError();
         return false;
     }
 
